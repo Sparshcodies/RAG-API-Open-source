@@ -1,0 +1,16 @@
+fastapi
+uvicorn
+pydantic[email]
+pydantic_settings
+PyJWT
+passlib[bcrypt]
+aiosqlite
+sqlalchemy
+langchain
+faiss-cpu
+PyPDF2
+python-dotenv
+python-multipart
+sentence-transformers
+python-docx 
+nltk
