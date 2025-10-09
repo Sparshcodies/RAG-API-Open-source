@@ -6,59 +6,74 @@ from typing import List
 
 from app.schemas import QueryRequest, QueryResponse
 from app.auth import get_current_user
-from app.models import User
+from app.models import User, QueryLog
 from app.vector_store import vector_store
 from app.database import get_db
 from app.models import QueryLog
 from app.rag_utils import embed_text
 
+from langchain_ollama.llms import OllamaLLM
+from langchain.chains import create_retrieval_chain
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_community.vectorstores import FAISS
+from langchain.chains.combine_documents import create_stuff_documents_chain
+from langchain_core.prompts import ChatPromptTemplate
+import os, torch
+
 router = APIRouter(prefix="/query", tags=["ai"])
+
+persist_directory = "faiss_db"
+model_name = "all-mpnet-base-v2"
+model_kwargs = {"device": "cuda" if torch.cuda.is_available() else "cpu"}
+encode_kwargs = {"normalize_embeddings": True}
+embeddings = HuggingFaceEmbeddings(model_name=model_name, model_kwargs=model_kwargs, encode_kwargs=encode_kwargs)
+
+try:
+    db_faiss = FAISS.load_local(persist_directory, embeddings, allow_dangerous_deserialization=True)
+except Exception as e:
+    db_faiss = None
+    print(f"⚠️ Could not load FAISS DB: {e}")
 
 @router.post("/", response_model=QueryResponse)
 async def query_qa(payload: QueryRequest, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    query_text = payload.query
-    top_k = payload.top_k or 5
+    query_text = payload.query.strip()
+    if not query_text:
+        raise HTTPException(status_code=400, detail="Query text cannot be empty")
 
-    if not query_text or not query_text.strip():
-        raise HTTPException(status_code=400, detail="Query text is empty")
+    # Create retriever
+    retriever = db_faiss.as_retriever(search_type="mmr", search_kwargs={"k": payload.top_k or 5, "lambda_mult": 0.7})
 
-    # compute embedding for query using sentence-transformers
-    q_emb = embed_text(query_text)
+    # Initialize Ollama LLM
+    llm = OllamaLLM(model="llama3.2:3b")
 
-    # query the vector store (returns list of {key, score, metadata})
-    hits = vector_store.query(q_emb, top_k=top_k)
+    # Create prompt
+    prompt = ChatPromptTemplate.from_template("""
+You are an intelligent system which provides accurate, long and explanatory answers based on the context.
+If the question is not in context then answer "I don't know."
+<context>
+{context}
+</context>
+Question: {input}""")
 
-    # assemble context and sources
-    context_pieces: List[str] = []
-    sources: List[str] = []
-    for h in hits:
-        meta = h.get("metadata", {}) or {}
-        preview = meta.get("text_preview", "")
-        context_pieces.append(preview)
-        sources.append(meta.get("doc_id"))
+    # Create document and retrieval chain
+    document_chain = create_stuff_documents_chain(llm, prompt)
+    retrieval_chain = create_retrieval_chain(retriever, document_chain)
 
-    # basic assembly of context; in production, call LangChain RetrievalQA here
-    context = "\n\n".join(context_pieces) if context_pieces else ""
-
-    # ====== LLM / LangChain integration point ======
-    # Replace the block below with a LangChain RetrievalQA or direct LLM call.
-    # Example (pseudo):
-    #   answer = run_langchain_retrieval_llm(query_text, context)
-    # For now we return a simple synthesized answer showing retrieved previews.
-    if context:
-        answer = f"Found {len(context_pieces)} relevant chunks. Context previews:\n\n{context[:2000]}"
-    else:
-        answer = "No relevant context found for the query."
-
-    # log query
+    # Get response
     try:
-        qlog = QueryLog(user_id=current_user.id, query_text=query_text, response_text=answer)
-        db.add(qlog)
+        response = retrieval_chain.invoke({"input": query_text})
+        answer = response.get("answer", "I don't know.")
+        sources = [doc.metadata.get("source", "") for doc in response.get("context", []) if hasattr(doc, "metadata")]
+        sources = [s for s in sources if s] or ["Unknown"]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"RAG processing failed: {e}")
+
+    # Log query
+    try:
+        log = QueryLog(user_id=current_user.id, query_text=query_text, response_text=answer)
+        db.add(log)
         await db.commit()
     except Exception:
         pass
 
-    # unique sources
-    uniq_sources = list({s for s in sources if s is not None})
-
-    return {"answer": answer, "sources": uniq_sources}
+    return {"answer": answer, "sources": sources}

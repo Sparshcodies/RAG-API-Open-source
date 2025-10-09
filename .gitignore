@@ -4,5 +4,7 @@ env/
 myenv/
 __pycache__/
 *.pyc
-
+uploads/
+vector_store/
 .env
+*.db
