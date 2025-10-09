@@ -1,10 +1,12 @@
-import uvicorn
+import os
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.database import init_db
 from app.routes import auth_routes, docs_routes, ai_routes
+
+os.makedirs(settings.upload_dir, exist_ok=True)
 
 app = FastAPI(title="RAG Backend API")
 
@@ -22,6 +24,10 @@ app.include_router(auth_routes.router)
 app.include_router(docs_routes.router)
 app.include_router(ai_routes.router)
 
+@app.on_event("startup")
+async def on_startup():
+    await init_db()
+    print("✅ Database tables created (if not exist).")
 
 @app.get("/")
 def root():
