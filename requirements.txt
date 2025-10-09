@@ -8,6 +8,8 @@ passlib==1.7.4
 aiosqlite
 sqlalchemy
 langchain-community
+langchain-ollama
+langchain-huggingface
 faiss-cpu
 PyPDF2
 python-dotenv
